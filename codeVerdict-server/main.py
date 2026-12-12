@@ -1,48 +1,49 @@
-from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel
 import subprocess, sys, tempfile, os
 
+from fastapi import FastAPI, HTTPException, Depends
+from pydantic import BaseModel
+from sqlalchemy.orm import Session
+
+from database import Base, engine, SessionLocal, get_db
+from models import Problem, ProblemCase, Submission
+
+Base.metadata.create_all(bind=engine)
+
+app = FastAPI(title="CodeVerdict")
 
 
-app = FastAPI(title="CodeJudge")
+def seed():
+    db = SessionLocal()
+    try:
+        if db.query(Problem).count() == 0:
+            db.add_all([
+                Problem(
+                    title="Sum of Two Numbers",
+                    description="Read two integers and print their sum.",
+                    test_cases=[
+                        ProblemCase(input="2 3", expected_output="5"),
+                        ProblemCase(input="10 20", expected_output="30"),
+                    ],
+                ),
+                Problem(
+                    title="Reverse a String",
+                    description="Read a string and print it reversed.",
+                    test_cases=[
+                        ProblemCase(input="hello", expected_output="olleh"),
+                        ProblemCase(input="abc", expected_output="cba"),
+                    ],
+                ),
+            ])
+            db.commit()
+    finally:
+        db.close()
+
+seed()
 
 
-# temporary storage, replaced by a database on Day 3
-problems = [
-    {"id": 1, "title": "Sum of Two Numbers",
-     "description": "Read two integers and print their sum.",
-     "tests": [{"input": "2 3", "output": "5"}, {"input": "10 20", "output": "30"}]},
-    {"id": 2, "title": "Reverse a String",
-     "description": "Read a string and print it reversed.",
-     "tests": [{"input": "hello", "output": "olleh"}]},
-]
-
-
-class Submission(BaseModel):
+class SubmissionIn(BaseModel):
     problem_id: int
     code: str
-
-
-@app.get("/problems")
-def list_problems():
-    return [{"id": p["id"], "title": p["title"]} for p in problems]
-
-
-@app.get("/problems/{problem_id}")
-def get_problem(problem_id: int):
-    for p in problems:
-        if p["id"] == problem_id:
-            return p
-    raise HTTPException(status_code=404, detail="Problem not found")
-
-
-@app.post("/submissions", status_code=201)
-def submit(sub: Submission):
-    problem = next((p for p in problems if p["id"] == sub.problem_id), None)
-    if problem is None:
-        raise HTTPException(status_code=404, detail="Problem not found")
-    verdict = judge(sub.code, problem["tests"])
-    return {"problem_id": sub.problem_id, "verdict": verdict}
 
 
 def run_code(code: str, test_input: str, timeout: int = 2):
@@ -66,11 +67,50 @@ def run_code(code: str, test_input: str, timeout: int = 2):
         os.remove(path)
 
 
-def judge(code: str, tests: list):
-    for t in tests:
-        status, output = run_code(code, t["input"])
+def judge(code: str, cases):
+    for case in cases:
+        status, output = run_code(code, case.input)
         if status != "OK":
             return status
-        if output != t["output"].strip():
+        if output != case.expected_output.strip():
             return "Wrong Answer"
     return "Accepted"
+
+
+@app.get("/problems")
+def list_problems(db: Session = Depends(get_db)):
+    problems = db.query(Problem).all()
+    return [{"id": p.id, "title": p.title} for p in problems]
+
+
+@app.get("/problems/{problem_id}")
+def get_problem(problem_id: int, db: Session = Depends(get_db)):
+    problem = db.get(Problem, problem_id)
+    if problem is None:
+        raise HTTPException(status_code=404, detail="Problem not found")
+    return {"id": problem.id, "title": problem.title, "description": problem.description}
+
+
+@app.post("/submissions", status_code=201)
+def submit(sub: SubmissionIn, db: Session = Depends(get_db)):
+    problem = db.get(Problem, sub.problem_id)
+    if problem is None:
+        raise HTTPException(status_code=404, detail="Problem not found")
+
+    verdict = judge(sub.code, problem.test_cases)
+
+    record = Submission(problem_id=sub.problem_id, code=sub.code, verdict=verdict)
+    db.add(record)
+    db.commit()
+    db.refresh(record)
+
+    return {"submission_id": record.id, "problem_id": record.problem_id, "verdict": verdict}
+
+
+@app.get("/submissions")
+def list_submissions(db: Session = Depends(get_db)):
+    rows = db.query(Submission).order_by(Submission.id.desc()).all()
+    return [
+        {"id": s.id, "problem_id": s.problem_id, "verdict": s.verdict, "created_at": s.created_at}
+        for s in rows
+    ]
