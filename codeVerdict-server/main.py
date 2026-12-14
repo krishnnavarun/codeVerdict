@@ -2,7 +2,9 @@ import subprocess, sys, tempfile, os
 
 from fastapi import FastAPI, HTTPException, Depends
 from pydantic import BaseModel
+
 from sqlalchemy.orm import Session
+from sqlalchemy import func, desc, asc
 
 from database import Base, engine, SessionLocal, get_db
 from models import Problem, ProblemCase, Submission
@@ -43,7 +45,6 @@ def seed():
         db.close()
 
 seed()
-
 
 class SubmissionIn(BaseModel):
     problem_id: int
@@ -132,7 +133,6 @@ def my_submissions(
         for s in rows
     ]
 
-
 class UserCreate(BaseModel):
     username: str
     password: str
@@ -155,3 +155,24 @@ def login(form: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get
     if user is None or not verify_password(form.password, user.password_hash):
         raise HTTPException(status_code=401, detail="Incorrect username or password")
     return {"access_token": create_access_token(user.id), "token_type": "bearer"}
+
+
+@app.get("/leaderboard")
+def leaderboard(db: Session = Depends(get_db)):
+    rows = (
+        db.query(
+            User.username,
+            func.count(func.distinct(Submission.problem_id)).label("solved"),
+            func.max(Submission.created_at).label("last_accepted"),
+        )
+        .join(Submission, Submission.user_id == User.id)
+        .filter(Submission.verdict == "Accepted")
+        .group_by(User.id, User.username)
+        .order_by(desc("solved"), asc("last_accepted"))
+        .limit(10)
+        .all()
+    )
+    return [
+        {"rank": i + 1, "username": r.username, "solved": r.solved}
+        for i, r in enumerate(rows)
+    ]
