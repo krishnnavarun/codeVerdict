@@ -7,6 +7,10 @@ from sqlalchemy.orm import Session
 from database import Base, engine, SessionLocal, get_db
 from models import Problem, ProblemCase, Submission
 
+from fastapi.security import OAuth2PasswordRequestForm
+from models import Problem, ProblemCase, Submission, User
+from security import hash_password, verify_password, create_access_token, get_current_user
+
 Base.metadata.create_all(bind=engine)
 
 app = FastAPI(title="CodeVerdict")
@@ -92,25 +96,62 @@ def get_problem(problem_id: int, db: Session = Depends(get_db)):
 
 
 @app.post("/submissions", status_code=201)
-def submit(sub: SubmissionIn, db: Session = Depends(get_db)):
+def submit(
+    sub: SubmissionIn,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
     problem = db.get(Problem, sub.problem_id)
     if problem is None:
         raise HTTPException(status_code=404, detail="Problem not found")
 
     verdict = judge(sub.code, problem.test_cases)
 
-    record = Submission(problem_id=sub.problem_id, code=sub.code, verdict=verdict)
+    record = Submission(
+        problem_id=sub.problem_id, user_id=user.id, code=sub.code, verdict=verdict
+    )
     db.add(record)
     db.commit()
     db.refresh(record)
-
     return {"submission_id": record.id, "problem_id": record.problem_id, "verdict": verdict}
 
 
 @app.get("/submissions")
-def list_submissions(db: Session = Depends(get_db)):
-    rows = db.query(Submission).order_by(Submission.id.desc()).all()
+def my_submissions(
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    rows = (
+        db.query(Submission)
+        .filter(Submission.user_id == user.id)
+        .order_by(Submission.id.desc())
+        .all()
+    )
     return [
         {"id": s.id, "problem_id": s.problem_id, "verdict": s.verdict, "created_at": s.created_at}
         for s in rows
     ]
+
+
+class UserCreate(BaseModel):
+    username: str
+    password: str
+
+
+@app.post("/auth/register", status_code=201)
+def register(data: UserCreate, db: Session = Depends(get_db)):
+    if db.query(User).filter(User.username == data.username).first():
+        raise HTTPException(status_code=409, detail="Username already taken")
+    user = User(username=data.username, password_hash=hash_password(data.password))
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+    return {"id": user.id, "username": user.username}
+
+
+@app.post("/auth/login")
+def login(form: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)):
+    user = db.query(User).filter(User.username == form.username).first()
+    if user is None or not verify_password(form.password, user.password_hash):
+        raise HTTPException(status_code=401, detail="Incorrect username or password")
+    return {"access_token": create_access_token(user.id), "token_type": "bearer"}
