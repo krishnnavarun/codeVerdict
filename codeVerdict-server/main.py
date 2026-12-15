@@ -1,4 +1,4 @@
-import subprocess, sys, tempfile, os
+import subprocess, sys, tempfile, os, uuid
 
 from fastapi import FastAPI, HTTPException, Depends
 from pydantic import BaseModel
@@ -51,25 +51,61 @@ class SubmissionIn(BaseModel):
     code: str
 
 
-def run_code(code: str, test_input: str, timeout: int = 2):
-    with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as f:
-        f.write(code)
-        path = f.name
-    try:
-        result = subprocess.run(
-            [sys.executable, path],
-            input=test_input,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
-        if result.returncode != 0:
-            return "Runtime Error", result.stderr
+SANDBOX_IMAGE = "python:3.12-slim"
+TIME_LIMIT = 2          # seconds the program itself may run
+MEMORY_LIMIT = "128m"
+OUTER_TIMEOUT = 15      # safety net: container start + run
+
+
+def run_code(code: str, test_input: str):
+    name = f"cv-{uuid.uuid4().hex[:12]}"
+    with tempfile.TemporaryDirectory() as tmp:
+        os.chmod(tmp, 0o755)
+        path = os.path.join(tmp, "main.py")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(code)
+        os.chmod(path, 0o644)
+
+        cmd = [
+            "docker", "run", "--rm", "-i",
+            "--name", name,
+            "--network", "none",
+            "--memory", MEMORY_LIMIT, "--memory-swap", MEMORY_LIMIT,
+            "--cpus", "0.5",
+            "--pids-limit", "64",
+            "--read-only",
+            "--tmpfs", "/tmp:rw,noexec,size=16m",
+            "--cap-drop", "ALL",
+            "--security-opt", "no-new-privileges",
+            "--user", "65534:65534",
+            "-e", "PYTHONDONTWRITEBYTECODE=1",
+            "--mount", f"type=bind,source={tmp},target=/sandbox,readonly",
+            SANDBOX_IMAGE,
+            "timeout", str(TIME_LIMIT), "python", "/sandbox/main.py",
+        ]
+        try:
+            result = subprocess.run(
+                cmd,
+                input=test_input,
+                capture_output=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=OUTER_TIMEOUT,
+            )
+        except subprocess.TimeoutExpired:
+            subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+            return "Time Limit Exceeded", ""
+
+    rc = result.returncode
+    if rc == 0:
         return "OK", result.stdout.strip()
-    except subprocess.TimeoutExpired:
+    if rc == 124:
         return "Time Limit Exceeded", ""
-    finally:
-        os.remove(path)
+    if rc == 137:
+        return "Memory Limit Exceeded", ""
+    if rc in (125, 126, 127):
+        return "System Error", result.stderr
+    return "Runtime Error", result.stderr
 
 
 def judge(code: str, cases):
