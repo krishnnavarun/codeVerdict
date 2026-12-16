@@ -1,4 +1,5 @@
-import subprocess, sys, tempfile, os, uuid
+from redis.exceptions import RedisError
+from jobs import enqueue
 
 from fastapi import FastAPI, HTTPException, Depends
 from pydantic import BaseModel
@@ -51,73 +52,6 @@ class SubmissionIn(BaseModel):
     code: str
 
 
-SANDBOX_IMAGE = "python:3.12-slim"
-TIME_LIMIT = 2          # seconds the program itself may run
-MEMORY_LIMIT = "128m"
-OUTER_TIMEOUT = 15      # safety net: container start + run
-
-
-def run_code(code: str, test_input: str):
-    name = f"cv-{uuid.uuid4().hex[:12]}"
-    with tempfile.TemporaryDirectory() as tmp:
-        os.chmod(tmp, 0o755)
-        path = os.path.join(tmp, "main.py")
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(code)
-        os.chmod(path, 0o644)
-
-        cmd = [
-            "docker", "run", "--rm", "-i",
-            "--name", name,
-            "--network", "none",
-            "--memory", MEMORY_LIMIT, "--memory-swap", MEMORY_LIMIT,
-            "--cpus", "0.5",
-            "--pids-limit", "64",
-            "--read-only",
-            "--tmpfs", "/tmp:rw,noexec,size=16m",
-            "--cap-drop", "ALL",
-            "--security-opt", "no-new-privileges",
-            "--user", "65534:65534",
-            "-e", "PYTHONDONTWRITEBYTECODE=1",
-            "--mount", f"type=bind,source={tmp},target=/sandbox,readonly",
-            SANDBOX_IMAGE,
-            "timeout", str(TIME_LIMIT), "python", "/sandbox/main.py",
-        ]
-        try:
-            result = subprocess.run(
-                cmd,
-                input=test_input,
-                capture_output=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=OUTER_TIMEOUT,
-            )
-        except subprocess.TimeoutExpired:
-            subprocess.run(["docker", "rm", "-f", name], capture_output=True)
-            return "Time Limit Exceeded", ""
-
-    rc = result.returncode
-    if rc == 0:
-        return "OK", result.stdout.strip()
-    if rc == 124:
-        return "Time Limit Exceeded", ""
-    if rc == 137:
-        return "Memory Limit Exceeded", ""
-    if rc in (125, 126, 127):
-        return "System Error", result.stderr
-    return "Runtime Error", result.stderr
-
-
-def judge(code: str, cases):
-    for case in cases:
-        status, output = run_code(code, case.input)
-        if status != "OK":
-            return status
-        if output != case.expected_output.strip():
-            return "Wrong Answer"
-    return "Accepted"
-
-
 @app.get("/problems")
 def list_problems(db: Session = Depends(get_db)):
     problems = db.query(Problem).all()
@@ -132,7 +66,7 @@ def get_problem(problem_id: int, db: Session = Depends(get_db)):
     return {"id": problem.id, "title": problem.title, "description": problem.description}
 
 
-@app.post("/submissions", status_code=201)
+@app.post("/submissions", status_code=202)
 def submit(
     sub: SubmissionIn,
     db: Session = Depends(get_db),
@@ -142,16 +76,33 @@ def submit(
     if problem is None:
         raise HTTPException(status_code=404, detail="Problem not found")
 
-    verdict = judge(sub.code, problem.test_cases)
-
     record = Submission(
-        problem_id=sub.problem_id, user_id=user.id, code=sub.code, verdict=verdict
+        problem_id=sub.problem_id, user_id=user.id, code=sub.code, verdict="Pending"
     )
     db.add(record)
     db.commit()
     db.refresh(record)
-    return {"submission_id": record.id, "problem_id": record.problem_id, "verdict": verdict}
 
+    try:
+        enqueue(record.id)
+    except RedisError:
+        record.verdict = "System Error"
+        db.commit()
+        raise HTTPException(status_code=503, detail="Judging queue unavailable")
+
+    return {"submission_id": record.id, "problem_id": record.problem_id, "verdict": "Pending"}
+
+
+@app.get("/submissions/{submission_id}")
+def get_submission(
+    submission_id: int,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    s = db.get(Submission, submission_id)
+    if s is None or s.user_id != user.id:
+        raise HTTPException(status_code=404, detail="Submission not found")
+    return {"id": s.id, "problem_id": s.problem_id, "verdict": s.verdict, "created_at": s.created_at}
 
 @app.get("/submissions")
 def my_submissions(
