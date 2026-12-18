@@ -3,6 +3,9 @@ from models import Problem, Submission
 from judge import judge
 from jobs import dequeue
 
+import time
+from redis.exceptions import RedisError
+
 Base.metadata.create_all(bind=engine)
 
 
@@ -31,7 +34,13 @@ def process(submission_id: int) -> None:
 if __name__ == "__main__":
     print("Worker started, waiting for jobs...")
     while True:
-        sid = dequeue()
+        try:
+            sid = dequeue()
+        except RedisError as e:
+            print("Redis problem, retrying in 3s:", e)
+            time.sleep(3)
+            continue
+
         if sid is not None:
             print(f"Judging submission {sid}")
             process(sid)
