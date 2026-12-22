@@ -43,5 +43,6 @@ if __name__ == "__main__":
 
         if sid is not None:
             print(f"Judging submission {sid}")
+            start = time.perf_counter()
             process(sid)
-            print(f"Finished submission {sid}")
+            print(f"Finished submission {sid} in {time.perf_counter() - start:.1f}s")
